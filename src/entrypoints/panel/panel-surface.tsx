@@ -261,6 +261,7 @@ export function PanelSurface({ pack }: { pack: PackPanelController }) {
                 )}
                 <TargetEvidence
                   evidence={allSupportedSummary.targetEvidence}
+                  runStatus={allSupportedSummary.status}
                   groupByReturn
                   foldRows={allSupportedSettled}
                 />
