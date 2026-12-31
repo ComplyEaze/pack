@@ -5,7 +5,10 @@ import type {
   FiledReturnsTargetEvidence,
 } from "../../src/connectors/gst/filed-returns-contracts";
 import { FULL_FISCAL_YEAR_PERIOD } from "../../src/connectors/gst/filed-returns-scope";
-import { TargetEvidence } from "../../src/entrypoints/popup/target-evidence";
+import {
+  TargetEvidence,
+  buildMissingItemsChecklist,
+} from "../../src/entrypoints/popup/target-evidence";
 
 describe("per-target evidence", () => {
   const summaryWith = (targetEvidence: FiledReturnsTargetEvidence[]): FiledReturnsFlowSummary => ({
@@ -183,4 +186,166 @@ describe("per-target evidence", () => {
     expect(markup).not.toMatch(/partly saved/i);
     expect(markup).toContain("evidence-partly-saved");
   });
+});
+
+describe("missing-items checklist", () => {
+  const allSupported = (
+    returnType: "GSTR-1" | "GSTR-3B" | "GSTR-2B",
+    period: "April" | "May" | "June",
+    outcome: FiledReturnsTargetEvidence["outcome"],
+  ) => ({
+    targetId: `ledger-synthetic-7f3a:${returnType}:${period}`,
+    financialYear: "2025-26",
+    period,
+    returnType,
+    artifactType: "PDF" as const,
+    outcome,
+  });
+
+  // Saved, partly-saved (a format the portal does not have), not filed, not generated and
+  // in-quarterly-return are all answered. Only what Pack has no confirmed file for is listed.
+  it("lists only the targets a stopped run has no confirmed file for", () => {
+    const checklist = buildMissingItemsChecklist(
+      [
+        allSupported("GSTR-3B", "April", "saved"),
+        allSupported("GSTR-3B", "May", "partly-saved"),
+        allSupported("GSTR-3B", "June", "quarterly-no-monthly-return"),
+        allSupported("GSTR-1", "April", "not-filed"),
+        allSupported("GSTR-1", "May", "needs-review"),
+        allSupported("GSTR-1", "June", "captured"),
+        allSupported("GSTR-2B", "April", "not-generated"),
+        allSupported("GSTR-2B", "May", "running"),
+        allSupported("GSTR-2B", "June", "pending"),
+      ],
+      {},
+      "blocked",
+    );
+
+    expect(checklist).toEqual({
+      itemCount: 4,
+      text: [
+        "GST returns to check (from Pack)",
+        "- [ ] GSTR-1 2025-26 May: Needs review",
+        "- [ ] GSTR-1 2025-26 June: Captured, ZIP not confirmed",
+        "- [ ] GSTR-2B 2025-26 May: Did not finish",
+        "- [ ] GSTR-2B 2025-26 June: Not finished",
+        "",
+        "Check Pack and your Downloads folder before retrying. A captured item could still be waiting for its ZIP.",
+      ].join("\n"),
+    });
+    // Redaction: no IDs, and no portal answer about whether the taxpayer filed.
+    expect(checklist?.text).not.toContain("ledger-synthetic");
+    expect(checklist?.text).not.toMatch(/not filed|not generated|quarterly/i);
+  });
+
+  it("distinguishes a captured file from a delivered ZIP", () => {
+    const checklist = buildMissingItemsChecklist(
+      [allSupported("GSTR-1", "June", "captured")],
+      {},
+      "blocked",
+    );
+    expect(checklist?.text).toContain("Captured, ZIP not confirmed");
+    expect(checklist?.text).toContain("A captured item could still be waiting for its ZIP.");
+    expect(checklist?.text).not.toContain("download again");
+  });
+
+  // `needs-review` collapses failed, blocked, cancelled, unconfirmed and manually observed. The
+  // checklist must not invent the distinction the evidence dropped.
+  it("never splits needs review into failed or unconfirmed", () => {
+    const checklist = buildMissingItemsChecklist(
+      [allSupported("GSTR-1", "April", "needs-review")],
+      {},
+      "partial",
+    );
+
+    expect(checklist?.text).toContain("GSTR-1 2025-26 April: Needs review");
+    expect(checklist?.text).not.toMatch(/failed|download unconfirmed/i);
+  });
+
+  it("offers nothing while the run is still going or its status is unknown", () => {
+    const evidence = [allSupported("GSTR-1", "April", "pending")];
+
+    expect(buildMissingItemsChecklist(evidence, {}, "running")).toBeNull();
+    expect(buildMissingItemsChecklist(evidence, {}, undefined)).toBeNull();
+  });
+
+  it("offers nothing when every target is answered", () => {
+    expect(
+      buildMissingItemsChecklist(
+        [allSupported("GSTR-3B", "April", "saved"), allSupported("GSTR-1", "April", "not-filed")],
+        {},
+        "complete",
+      ),
+    ).toBeNull();
+  });
+
+  // Fail closed: a typed field is not proof of a safe value. A row whose identity does not pass
+  // the scope validators is counted, so the total stays honest, but nothing from it is copied.
+  it("counts a row it cannot validate without copying any of its fields", () => {
+    const checklist = buildMissingItemsChecklist(
+      [
+        { period: "April", outcome: "needs-review" },
+        { period: "April 27AAAAA0000A1Z5", outcome: "needs-review" },
+      ],
+      { financialYear: "2025-26", returnType: "GSTR-3B" },
+      "blocked",
+    );
+
+    expect(checklist?.itemCount).toBe(2);
+    expect(checklist?.text).toContain("- [ ] GSTR-3B 2025-26 April: Needs review");
+    expect(checklist?.text).toContain(
+      "- [ ] 1 more item Pack cannot name here: see the Pack panel",
+    );
+    expect(checklist?.text).not.toContain("27AAAAA0000A1Z5");
+
+    expect(
+      buildMissingItemsChecklist(
+        [{ period: "April", outcome: "pending" }],
+        { financialYear: "FY 2025-26 (Acme Traders)", returnType: "GSTR-3B" },
+        "cancelled",
+      )?.text,
+    ).not.toContain("Acme");
+  });
+
+  it("counts unfinished targets only after a run stops", () => {
+    const evidence = [
+      { period: "April", outcome: "needs-review" as const },
+      { period: "May", outcome: "pending" as const },
+      { period: "June", outcome: "pending" as const },
+    ];
+    const blocked = { ...summaryWithStatus(evidence), status: "blocked" as const };
+    const running = { ...summaryWithStatus(evidence), status: "running" as const };
+
+    const blockedMarkup = renderToStaticMarkup(<TargetEvidence summary={blocked} />);
+    expect(blockedMarkup).toContain("2 not finished");
+    expect(blockedMarkup).toContain("Copy list of 3 missing items");
+
+    const runningMarkup = renderToStaticMarkup(<TargetEvidence summary={running} />);
+    expect(runningMarkup).not.toContain("not finished");
+    expect(runningMarkup).not.toContain("Copy list");
+  });
+
+  function summaryWithStatus(
+    targetEvidence: FiledReturnsTargetEvidence[],
+  ): FiledReturnsFlowSummary {
+    return {
+      scope: {
+        artifactType: "PDF",
+        financialYear: "2025-26",
+        period: FULL_FISCAL_YEAR_PERIOD,
+        returnType: "GSTR-3B",
+      },
+      status: "partial",
+      completedPeriods: [],
+      targetEvidence,
+      totalPeriods: targetEvidence.length,
+      flowStep: {
+        connectorId: "gst",
+        scopeId: "gst-filed-returns-gstr3b-pdf-private-v0",
+        state: "blocked",
+        safeMessage: "",
+        safeSignals: [],
+      },
+    };
+  }
 });
