@@ -83,7 +83,10 @@ describe("panel evidence count ownership", () => {
     expect(markup).toContain("2 of 7 saved");
     expect(markup).toContain("1 without a format the portal does not have");
     expect(markup).toContain("1 captured, ZIP not confirmed");
-    for (const label of ["Not filed", "In progress", "Waiting", "Needs review"]) {
+    expect(markup).toContain("2 not finished");
+    expect(markup).toContain("Copy list of 4 missing items");
+    expect(markup).not.toContain(">In progress<");
+    for (const label of ["Not filed", "Did not finish", "Waiting", "Needs review"]) {
       expect(markup).toContain(`>${label}<`);
     }
     expect(markup).not.toMatch(/\b\d+ ready\b/);
